@@ -42,15 +42,27 @@ const save = () => {
 };
 
 async function api(path, init = {}) {
-  const res = await fetch(base + path, {
-    ...init,
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers || {}),
-    },
-  });
+  // Reads retry transient 5xx/network blips; order placement never retries,
+  // so a tick can never double-send an order after an ambiguous failure.
+  const attempts = !init.method || init.method === "GET" ? 3 : 1;
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await fetch(base + path, {
+        ...init,
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+          authorization: `Bearer ${apiKey}`,
+          ...(init.headers || {}),
+        },
+      });
+      if (res.status < 500 || attempt >= attempts) break;
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+  }
   const text = await res.text();
   let body;
   try {
@@ -87,8 +99,9 @@ const positions = new Map(
 );
 const open = (await api("/v1/orders?status=open&limit=100")).body;
 const openSymbols = new Set((open.items || open.orders || []).map((o) => o.symbol));
+const gross = [...positions.values()].reduce((sum, p) => sum + Math.abs(Number(p.market_value) || 0), 0);
 console.log(
-  `tick equity=${equity.toFixed(2)} cash=${Number(account.cash).toFixed(2)} seq=${state.seq} open=[${[...openSymbols]}]`,
+  `tick equity=${equity.toFixed(2)} cash=${Number(account.cash).toFixed(2)} gross=${((gross / equity) * 100).toFixed(2)}% seq=${state.seq} open=[${[...openSymbols]}]`,
 );
 
 for (const [symbol, frac] of Object.entries(TARGETS)) {
